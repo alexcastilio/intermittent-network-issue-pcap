@@ -1,0 +1,193 @@
+# =====================================================================
+# Namespace + RBAC: probe and capture pods read/patch a trigger CM.
+# =====================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: debug-network
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: debug-network
+  namespace: debug-network
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capture-trigger
+  namespace: debug-network
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: capture-trigger
+  namespace: debug-network
+subjects:
+  - kind: ServiceAccount
+    name: debug-network
+    namespace: debug-network
+roleRef:
+  kind: Role
+  name: capture-trigger
+  apiGroup: rbac.authorization.k8s.io
+---
+# The cross-node trigger flag. Reset triggered="false" to re-arm.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: capture-trigger
+  namespace: debug-network
+data:
+  triggered: "false"
+---
+# =====================================================================
+# Capture DaemonSet: runs on EVERY node, host netns, -i any.
+# Continuous ring buffer; freezes ~2s after the trigger flag flips,
+# then captures 60s more and holds the files.
+# =====================================================================
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: debug-capture
+  namespace: debug-network
+  labels:
+    app: debug-capture
+spec:
+  selector:
+    matchLabels:
+      app: debug-capture
+  template:
+    metadata:
+      labels:
+        app: debug-capture
+    spec:
+      serviceAccountName: debug-network
+      hostNetwork: true                 # capture in the NODE's network namespace
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+        - operator: "Exists"
+      volumes:
+        - name: captures
+          hostPath:                      # survives container restart; pull from node too
+            path: /var/log/debug-capture
+            type: DirectoryOrCreate
+      containers:
+        - name: tcpdump
+          image: nicolaka/netshoot       # has tcpdump + curl
+          securityContext:
+            privileged: true             # simplest across CNIs; NET_RAW+NET_ADMIN also works
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+          volumeMounts:
+            - name: captures
+              mountPath: /captures
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -u
+              CAP_DIR=/captures
+              API="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT_HTTPS:-443}"
+              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+              CACERT=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              mkdir -p "$CAP_DIR"
+              # Ring buffer: 10 x 50MB = ~500MB max. DNS(53) + apiserver(443/6443).
+              tcpdump -i any -s 0 -W 10 -C 50 -Z root \
+                -w "$CAP_DIR/ring-${NODE_NAME}.pcap" \
+                'port 53 or port 443 or port 6443' &
+              PID=$!
+              echo "[CAPTURE] tcpdump pid ${PID} running on ${NODE_NAME}, polling trigger..."
+              while true; do
+                RESP=$(curl --silent --cacert "$CACERT" -H "Authorization: Bearer $TOKEN" \
+                  "$API/api/v1/namespaces/debug-network/configmaps/capture-trigger")
+                case "$RESP" in
+                  *'"triggered"'*'"true"'*) break ;;
+                esac
+                sleep 2
+              done
+              echo "[CAPTURE] trigger detected on ${NODE_NAME}; capturing 60s more..."
+              sleep 60
+              kill "$PID" 2>/dev/null
+              echo "[CAPTURE] frozen on ${NODE_NAME}:"; ls -lh "$CAP_DIR"
+              sleep infinity
+          resources:
+            requests: { cpu: "200m", memory: "128Mi" }
+            limits:   { cpu: "1",    memory: "512Mi" }
+      restartPolicy: Always
+---
+# =====================================================================
+# Probe DaemonSet: same as your original, but on failure it flips the
+# trigger ConfigMap via the apiserver IP (KUBERNETES_SERVICE_HOST),
+# which needs NO DNS, so it works even during the DNS outage.
+# =====================================================================
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: debug-network
+  namespace: debug-network
+  labels:
+    app: debug-network
+spec:
+  selector:
+    matchLabels:
+      app: debug-network
+  template:
+    metadata:
+      labels:
+        app: debug-network
+    spec:
+      serviceAccountName: debug-network
+      tolerations:
+        - operator: "Exists"
+      containers:
+        - name: curl-k8s-api
+          image: buildpack-deps:bookworm-curl
+          env:
+            - name: TARGET_URL
+              value: https://kubernetes.default/api   # real run: DNS path to reproduce
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+          command:
+            - /bin/sh
+            - -c
+            - |
+              TARGET_URL="${TARGET_URL}"
+              API="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT_HTTPS:-443}"
+              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+              CACERT=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              while true; do
+                RESPONSE=$(curl \
+                  -H "Authorization: Bearer ${TOKEN}" \
+                  --cacert "$CACERT" \
+                  --silent --show-error --no-keepalive --retry 0 \
+                  --write-out "\nnamelookup=%{time_namelookup} connect=%{time_connect} appconnect=%{time_appconnect} starttransfer=%{time_starttransfer} total=%{time_total} remote_ip=%{remote_ip} http_code=%{http_code}" \
+                  --max-time 2 \
+                  "${TARGET_URL}" 2>&1)
+                EXIT_CODE=$?
+                DETAILS=$(echo "${RESPONSE}" | tail -n1)
+                BODY=$(echo "${RESPONSE}" | head -n -1)
+                if [ ${EXIT_CODE} -ne 0 ]; then
+                  TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+                  echo "[${TS}] [K8S-API] ERROR - curl failed (exit code: ${EXIT_CODE}) - HTTP Details: ${DETAILS} - HTTP Body: ${BODY}"
+                  # Flip the trigger once per pod (no DNS: uses apiserver ClusterIP).
+                  if [ ! -f /tmp/triggered ]; then
+                    curl --silent --cacert "$CACERT" -H "Authorization: Bearer ${TOKEN}" \
+                      -H 'Content-Type: application/merge-patch+json' -X PATCH \
+                      --data "{\"data\":{\"triggered\":\"true\",\"triggeredAt\":\"${TS}\",\"node\":\"${NODE_NAME}\"}}" \
+                      "$API/api/v1/namespaces/debug-network/configmaps/capture-trigger" >/dev/null \
+                      && touch /tmp/triggered \
+                      && echo "[${TS}] [CAPTURE] trigger flag set by ${NODE_NAME}"
+                  fi
+                fi
+                sleep 5
+              done
+          resources:
+            requests: { cpu: "500m", memory: "256Mi" }
+            limits:   { cpu: "500m", memory: "256Mi" }
+      restartPolicy: Always
