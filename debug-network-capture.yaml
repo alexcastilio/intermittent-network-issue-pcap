@@ -1,54 +1,46 @@
 # =====================================================================
-# Namespace + RBAC: probe and capture pods read/patch a trigger CM.
+# Continuous, multi-event network capture.
+# ---------------------------------------------------------------------
+# Node-local, RBAC-free coordination:
+#
+#   * keeps the tcpdump ring buffer running forever (never stops), and
+#   * on EACH distinct outage, copies just the packets around the event
+#     (T-60s .. T+60s, where T is when the probe saw the failure) into a
+#     per-error folder /var/log/debug-capture/error-<event-id>-<node>/.
+#   * the probe re-arms only after a successful request ends the outage.
+#
+# This keeps only a small ~2-minute window per event instead of the whole
+# ring buffer, and continues capturing until the next error happens.
+#
+# How coordination works:
+#   * Both DaemonSets place one pod per node and share a hostPath dir.
+#   * On the first failure of an outage, the probe writes a node-local
+#     trigger file. Repeated failures in that outage do not create events.
+#   * The capture pod on the SAME node consumes the trigger and extracts
+#     the event window after the configured post-event interval.
+#   * Node-local trigger => no cross-node fan-out, no API server, no RBAC.
+#
+# Window trimming uses `mergecap` + `editcap`, both provided by the
+# `tshark` / `wireshark-common` package already present in nicolaka/netshoot.
+#
+# CAVEATS:
+#   * Captures accumulate until cleanup-captures.yaml is run. Watch node
+#     disk under /var/log/debug-capture.
+#   * The "1 minute before" part is only as complete as the ring buffer:
+#     if traffic is heavy and the oldest packets already rolled off
+#     (-W 5 -C 50 => ~250MB), the pre-event window may be shorter. Tune
+#     -W / -C for more history.
 # =====================================================================
 apiVersion: v1
 kind: Namespace
 metadata:
   name: debug-network
 ---
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: debug-network
-  namespace: debug-network
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: capture-trigger
-  namespace: debug-network
-rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "patch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: capture-trigger
-  namespace: debug-network
-subjects:
-  - kind: ServiceAccount
-    name: debug-network
-    namespace: debug-network
-roleRef:
-  kind: Role
-  name: capture-trigger
-  apiGroup: rbac.authorization.k8s.io
----
-# The cross-node trigger flag. Reset triggered="false" to re-arm.
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: capture-trigger
-  namespace: debug-network
-data:
-  triggered: "false"
----
 # =====================================================================
 # Capture DaemonSet: runs on EVERY node, host netns, -i any.
-# Continuous ring buffer; freezes ~2s after the trigger flag flips,
-# then captures 60s more and holds the files.
+# Continuous ring buffer that NEVER stops. On each node-local trigger
+# file it captures 60s more, snapshots the ring safely, extracts the
+# [T-60s .. T+60s] window, and waits for the next outage.
 # =====================================================================
 apiVersion: apps/v1
 kind: DaemonSet
@@ -66,24 +58,31 @@ spec:
       labels:
         app: debug-capture
     spec:
-      serviceAccountName: debug-network
+      # No serviceAccountName -> uses the namespace `default` SA. Capture
+      # coordination makes no API calls, so no additional RBAC is required.
       hostNetwork: true                 # capture in the NODE's network namespace
       dnsPolicy: ClusterFirstWithHostNet
       tolerations:
         - operator: "Exists"
       volumes:
         - name: captures
-          hostPath:                      # survives container restart; pull from node too
+          hostPath:                      # shared with the probe pod on the same node
             path: /var/log/debug-capture
             type: DirectoryOrCreate
       containers:
         - name: tcpdump
-          image: nicolaka/netshoot       # has tcpdump + curl
+          image: nicolaka/netshoot       # has tcpdump + mergecap/editcap (wireshark-common)
           securityContext:
             privileged: true             # simplest across CNIs; NET_RAW+NET_ADMIN also works
           env:
             - name: NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            # Seconds to keep capturing AFTER the event (the "1m after" half).
+            - name: POST_EVENT_SECONDS
+              value: "60"
+            # Seconds BEFORE the event to keep (the "1m before" half).
+            - name: PRE_EVENT_SECONDS
+              value: "60"
           volumeMounts:
             - name: captures
               mountPath: /captures
@@ -93,38 +92,128 @@ spec:
             - |
               set -u
               CAP_DIR=/captures
-              API="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT_HTTPS:-443}"
-              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
-              CACERT=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
               mkdir -p "$CAP_DIR"
-              # Ring buffer: 10 x 50MB = ~500MB max. DNS(53) + apiserver(443/6443).
-              tcpdump -i any -s 0 -W 10 -C 50 -Z root \
-                -w "$CAP_DIR/ring-${NODE_NAME}.pcap" \
+              TRIGGER="$CAP_DIR/trigger-${NODE_NAME}"
+              RING="$CAP_DIR/ring-${NODE_NAME}.pcap"
+              LOCK="/tmp/snapshot-${NODE_NAME}.lock"
+
+              # Continuous ring buffer: 5 x 50MB = ~250MB max, never stopped.
+              # DNS(53) + apiserver(443/6443).
+              tcpdump -i any -s 0 -W 5 -C 50 -Z root \
+                -w "$RING" \
                 'port 53 or port 443 or port 6443' &
               PID=$!
-              echo "[CAPTURE] tcpdump pid ${PID} running on ${NODE_NAME}, polling trigger..."
+              echo "[CAPTURE] tcpdump pid ${PID} running on ${NODE_NAME}, polling ${TRIGGER}..."
+
               while true; do
-                RESP=$(curl --silent --cacert "$CACERT" -H "Authorization: Bearer $TOKEN" \
-                  "$API/api/v1/namespaces/debug-network/configmaps/capture-trigger")
-                case "$RESP" in
-                  *'"triggered"'*'"true"'*) break ;;
-                esac
-                sleep 2
+                # Wait for the probe to drop a trigger file for this node.
+                while [ ! -f "$TRIGGER" ]; do
+                  # Bail out (and let the pod restart) if tcpdump died.
+                  kill -0 "$PID" 2>/dev/null || { echo "[CAPTURE] tcpdump exited; restarting pod"; exit 1; }
+                  sleep 2
+                done
+
+                # Consume the trigger so a later, distinct outage can queue while
+                # this event's post-window is being collected.
+                EPOCH=$(sed -n 's/.*epoch=\([0-9][0-9]*\).*/\1/p' "$TRIGGER" 2>/dev/null)
+                [ -n "$EPOCH" ] || EPOCH=$(date -u +%s)
+                EVENT_ID=$(sed -n 's/.*event_id=\([^ ]*\).*/\1/p' "$TRIGGER" 2>/dev/null)
+                [ -n "$EVENT_ID" ] || EVENT_ID="${EPOCH}-unknown"
+                TRIGGER_LINE=$(cat "$TRIGGER" 2>/dev/null)
+                EVENT_TRIGGER="/tmp/trigger-${NODE_NAME}-${EVENT_ID}"
+                mv "$TRIGGER" "$EVENT_TRIGGER"
+
+                echo "[CAPTURE] outage ${EVENT_ID} on ${NODE_NAME} (${TRIGGER_LINE}); scheduling ${POST_EVENT_SECONDS}s post-event window..."
+
+                (
+                  sleep "$POST_EVENT_SECONDS"
+
+                  START=$((EPOCH - PRE_EVENT_SECONDS))
+                  END=$((EPOCH + POST_EVENT_SECONDS))
+                  START_STR=$(date -u -d "@${START}" "+%Y-%m-%d %H:%M:%S")
+                  END_STR=$(date -u -d "@${END}" "+%Y-%m-%d %H:%M:%S")
+
+                  OUT="$CAP_DIR/error-${EVENT_ID}-${NODE_NAME}"
+                  SNAP="$CAP_DIR/.snapshot-${EVENT_ID}-${NODE_NAME}"
+                  MERGED="/tmp/merged-${EVENT_ID}-${NODE_NAME}.pcap"
+                  mkdir -p "$OUT"
+                  {
+                    echo "node=${NODE_NAME}"
+                    echo "event_id=${EVENT_ID}"
+                    echo "status=processing"
+                    echo "event_epoch=${EPOCH}"
+                    echo "window_start_utc=${START_STR}"
+                    echo "window_end_utc=${END_STR}"
+                    echo "trigger_line=${TRIGGER_LINE}"
+                  } > "$OUT/metadata.txt"
+
+                  # Only one extraction may pause tcpdump at a time. Pausing it
+                  # makes all ring slices stable while they are copied.
+                  while ! mkdir "$LOCK" 2>/dev/null; do sleep 1; done
+                  PAUSED=false
+                  resume_capture() {
+                    if [ "$PAUSED" = true ]; then kill -CONT "$PID" 2>/dev/null || true; fi
+                    rmdir "$LOCK" 2>/dev/null || true
+                  }
+                  trap resume_capture EXIT HUP INT TERM
+                  mkdir -p "$SNAP"
+                  if ! kill -STOP "$PID" 2>/dev/null; then
+                    echo "[CAPTURE] cannot pause tcpdump for ${EVENT_ID}"
+                    sed -i 's/^status=processing$/status=snapshot_failed/' "$OUT/metadata.txt"
+                    rm -f "$EVENT_TRIGGER"
+                    exit 1
+                  fi
+                  PAUSED=true
+                  if ! cp "$RING"* "$SNAP/"; then
+                    echo "[CAPTURE] cannot snapshot ring for ${EVENT_ID}"
+                    sed -i 's/^status=processing$/status=snapshot_failed/' "$OUT/metadata.txt"
+                    rm -f "$EVENT_TRIGGER"
+                    exit 1
+                  fi
+                  if ! kill -CONT "$PID" 2>/dev/null; then
+                    echo "[CAPTURE] cannot resume tcpdump for ${EVENT_ID}"
+                    sed -i 's/^status=processing$/status=resume_failed/' "$OUT/metadata.txt"
+                    rm -f "$EVENT_TRIGGER"
+                    exit 1
+                  fi
+                  PAUSED=false
+                  rmdir "$LOCK"
+                  trap - EXIT HUP INT TERM
+
+                  STATUS=complete
+                  if mergecap -w "$MERGED" "$SNAP"/ring-* 2>"$OUT/mergecap.err"; then
+                    if editcap -A "$START_STR" -B "$END_STR" "$MERGED" "$OUT/window-${NODE_NAME}.pcap" 2>"$OUT/editcap.err"; then
+                      rm -rf "$SNAP"
+                      rm -f "$MERGED" "$OUT/mergecap.err" "$OUT/editcap.err"
+                      echo "[CAPTURE] wrote $OUT/window-${NODE_NAME}.pcap window=[${START_STR} .. ${END_STR}] UTC"
+                    else
+                      STATUS=trim_failed
+                      mv "$MERGED" "$OUT/merged-untrimmed.pcap"
+                      mv "$SNAP" "$OUT/raw-ring"
+                      echo "[CAPTURE] editcap failed for ${EVENT_ID}; retained merged and raw captures"
+                    fi
+                  else
+                    STATUS=merge_failed
+                    mv "$SNAP" "$OUT/raw-ring"
+                    echo "[CAPTURE] mergecap failed for ${EVENT_ID}; retained raw captures"
+                  fi
+
+                  sed -i "s/^status=processing$/status=${STATUS}/" "$OUT/metadata.txt"
+                  rm -f "$EVENT_TRIGGER"
+
+                  ls -lh "$OUT"
+                ) &
+
+                echo "[CAPTURE] waiting for the next distinct outage on ${NODE_NAME}..."
               done
-              echo "[CAPTURE] trigger detected on ${NODE_NAME}; capturing 60s more..."
-              sleep 60
-              kill "$PID" 2>/dev/null
-              echo "[CAPTURE] frozen on ${NODE_NAME}:"; ls -lh "$CAP_DIR"
-              sleep infinity
           resources:
             requests: { cpu: "200m", memory: "128Mi" }
             limits:   { cpu: "1",    memory: "512Mi" }
       restartPolicy: Always
 ---
 # =====================================================================
-# Probe DaemonSet: same as your original, but on failure it flips the
-# trigger ConfigMap via the apiserver IP (KUBERNETES_SERVICE_HOST),
-# which needs NO DNS, so it works even during the DNS outage.
+# Probe DaemonSet: curls the target and writes one node-local trigger per
+# outage. It remains latched while requests fail and re-arms on success.
 # =====================================================================
 apiVersion: apps/v1
 kind: DaemonSet
@@ -142,9 +231,15 @@ spec:
       labels:
         app: debug-network
     spec:
-      serviceAccountName: debug-network
+      # No serviceAccountName -> `default` SA. Its projected token is used
+      # only by the request under test, not for capture coordination.
       tolerations:
         - operator: "Exists"
+      volumes:
+        - name: captures
+          hostPath:                      # same node dir the capture pod watches
+            path: /var/log/debug-capture
+            type: DirectoryOrCreate
       containers:
         - name: curl-k8s-api
           image: buildpack-deps:bookworm-curl
@@ -153,14 +248,18 @@ spec:
               value: https://kubernetes.default/api   # real run: DNS path to reproduce
             - name: NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+          volumeMounts:
+            - name: captures
+              mountPath: /captures
           command:
             - /bin/sh
             - -c
             - |
               TARGET_URL="${TARGET_URL}"
-              API="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT_HTTPS:-443}"
-              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
               CACERT=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+              TRIGGER="/captures/trigger-${NODE_NAME}"
+              OUTAGE="/captures/outage-${NODE_NAME}"
               while true; do
                 RESPONSE=$(curl \
                   -H "Authorization: Bearer ${TOKEN}" \
@@ -174,16 +273,21 @@ spec:
                 BODY=$(echo "${RESPONSE}" | head -n -1)
                 if [ ${EXIT_CODE} -ne 0 ]; then
                   TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+                  EPOCH=$(date -u +%s)
                   echo "[${TS}] [K8S-API] ERROR - curl failed (exit code: ${EXIT_CODE}) - HTTP Details: ${DETAILS} - HTTP Body: ${BODY}"
-                  # Flip the trigger once per pod (no DNS: uses apiserver ClusterIP).
-                  if [ ! -f /tmp/triggered ]; then
-                    curl --silent --cacert "$CACERT" -H "Authorization: Bearer ${TOKEN}" \
-                      -H 'Content-Type: application/merge-patch+json' -X PATCH \
-                      --data "{\"data\":{\"triggered\":\"true\",\"triggeredAt\":\"${TS}\",\"node\":\"${NODE_NAME}\"}}" \
-                      "$API/api/v1/namespaces/debug-network/configmaps/capture-trigger" >/dev/null \
-                      && touch /tmp/triggered \
-                      && echo "[${TS}] [CAPTURE] trigger flag set by ${NODE_NAME}"
+                  if [ ! -f "$OUTAGE" ] && [ ! -f "$TRIGGER" ]; then
+                    EVENT_ID="${EPOCH}-$$"
+                    TMP="/captures/.trigger-${NODE_NAME}-${EVENT_ID}"
+                    LINE="node=${NODE_NAME} triggeredAt=${TS} epoch=${EPOCH} event_id=${EVENT_ID} exit=${EXIT_CODE}"
+                    echo "$LINE" > "$OUTAGE"
+                    echo "$LINE" > "$TMP"
+                    mv "$TMP" "$TRIGGER"
+                    echo "[${TS}] [CAPTURE] outage ${EVENT_ID} started on ${NODE_NAME}"
                   fi
+                elif [ -f "$OUTAGE" ]; then
+                  TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+                  rm -f "$OUTAGE"
+                  echo "[${TS}] [K8S-API] RECOVERED - probe succeeded; re-armed on ${NODE_NAME}"
                 fi
                 sleep 5
               done

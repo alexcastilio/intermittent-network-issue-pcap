@@ -1,217 +1,172 @@
 # Intermittent Network Failure Capture for Kubernetes
 
-Trigger a packet capture **only when an intermittent failure actually happens**, without
-storing terabytes of traffic. A probe DaemonSet curls the Kubernetes API every few seconds;
-when it fails, it flips a cluster-wide trigger and a node-level `tcpdump` ring buffer freezes
-itself so the packets around the failure are preserved on every node.
+Capture bounded packet windows around intermittent Kubernetes API failures without keeping an
+unbounded packet trace. The repository deploys one probe and one capture pod per node. Capture
+coordination is node-local and requires no custom RBAC.
 
 ## How it works
 
-The problem with "start tcpdump after we see the error" is timing: by the time `curl`
-reports a timeout, the interesting packets have already gone by. So instead we run a
-**continuous, size-bounded ring buffer** and **freeze it** the moment a failure is detected.
+`debug-network-capture.yaml` creates two DaemonSets in `debug-network`:
 
-```
-┌──────────────────────────────┐         ┌──────────────────────────────────────────┐
-│ Probe DaemonSet              │  PATCH  │ ConfigMap: capture-trigger                │
-│ (curl-k8s-api, pod netns)    │ ──────▶ │   triggered: "false" → "true"             │
-│ curls API every 5s           │  (via   │                                            │
-│ on failure → flip trigger    │  apiIP) └──────────────────────────────────────────┘
-└──────────────────────────────┘                         ▲ poll every 2s
-                                                          │
-┌──────────────────────────────────────────────────────────────────────────────────┐
-│ Capture DaemonSet (tcpdump, hostNetwork, -i any) — ONE PER NODE                    │
-│ continuous ring buffer (10 x 50MB ≈ 500MB max) → on trigger: +60s then freeze      │
-└──────────────────────────────────────────────────────────────────────────────────┘
-```
+- `debug-network` probes `https://kubernetes.default/api` every five seconds from the pod
+  network namespace.
+- `debug-capture` runs privileged, host-networked `tcpdump -i any` with a rolling
+  `5 x 50 MB` ring under the node hostPath `/var/log/debug-capture`.
 
-Key design choices:
+On the first failed probe in an outage, the probe writes `trigger-<node>` to the shared
+hostPath. Repeated failures remain part of that outage and do not produce more captures. The
+probe re-arms only after a successful request, so a later outage produces a new event.
 
-- **Ring buffer (`-W 10 -C 50`)** caps disk at ~500 MB per node; oldest packets roll off
-  until the failure freezes the buffer. The packets *before* the failure are preserved.
-- **Capture on every node, in the host network namespace, with `-i any`.** This captures
-  the node uplink (`eth0`) **and** every pod veth on that node. You get both ends of the
-  connection — the client pod side and the CoreDNS side — without targeting individual
-  CoreDNS pods. Works no matter how many CoreDNS replicas exist or where they are scheduled.
-- **The trigger is set via the apiserver ClusterIP (`KUBERNETES_SERVICE_HOST`), not DNS.**
-  Since the failure being investigated is often a DNS outage, the probe must not depend on
-  DNS to raise the alarm. The ClusterIP is an environment variable, so no resolution is needed.
-- **BPF filter `port 53 or port 443 or port 6443`** keeps only DNS and apiserver traffic,
-  dramatically reducing capture size.
+For each event, the capture pod:
 
-## Components (all in `debug-network-capture.yaml`)
+1. Continues capturing for `POST_EVENT_SECONDS` (60 by default).
+2. Briefly pauses tcpdump and copies stable ring slices into an event snapshot.
+3. Immediately resumes tcpdump.
+4. Uses `mergecap` and `editcap` to retain `PRE_EVENT_SECONDS` before the event through
+   `POST_EVENT_SECONDS` after it.
 
-| Resource | Purpose |
+The default BPF filter is `port 53 or port 443 or port 6443`, capturing DNS and Kubernetes API
+traffic while limiting disk use. Triggers are local to each node; there is no cluster-wide
+ConfigMap fan-out.
+
+## Repository files
+
+| File | Purpose |
 | --- | --- |
-| `Namespace debug-network` | Isolates everything. |
-| `ServiceAccount` + `Role` + `RoleBinding` | Lets pods `get`/`patch` the trigger ConfigMap. |
-| `ConfigMap capture-trigger` | Cluster-wide trigger flag (`triggered: "true"/"false"`). |
-| `DaemonSet debug-capture` | Node-level `tcpdump` ring buffer; freezes on trigger. |
-| `DaemonSet debug-network` | The curl probe; flips the trigger on failure. |
+| `debug-network-capture.yaml` | Canonical probe and continuous multi-event capture deployment |
+| `download-pcaps.sh` | Downloads capture data from every capture pod to `./pcaps/` |
+| `cleanup-captures.yaml` | Destructively clears `/var/log/debug-capture` on every node |
 
 ## Prerequisites
 
-- `kubectl` access with permission to create the resources above (RBAC, DaemonSets).
-- The cluster must allow **privileged** + **hostNetwork** pods (the capture DaemonSet needs
-  them to sniff in the host network namespace). If a PodSecurity admission policy blocks this,
-  label the namespace to allow it, e.g.:
-  ```bash
-  kubectl label ns debug-network \
-    pod-security.kubernetes.io/enforce=privileged --overwrite
-  ```
-- Outbound pull access to the images `buildpack-deps:bookworm-curl` and `nicolaka/netshoot`.
+- Permission to create a namespace and DaemonSets.
+- Admission policy allowing privileged, host-networked pods and hostPath volumes.
+- Pull access to `buildpack-deps:bookworm-curl`, `nicolaka/netshoot`, and, for cleanup,
+  `busybox`.
+- `kubectl`; local `tcpdump` or Wireshark is useful for analysis.
 
-## Running the investigation
+If Pod Security admission blocks the capture pod:
 
-> **Private clusters (e.g. private AKS):** if the API server has no public endpoint, run
-> every `kubectl` command below through `az aks command invoke`, which executes inside the
-> cluster. Upload the manifest with `--file`. Example:
-> ```bash
-> az aks command invoke -g <rg> -n <cluster> \
->   --command "kubectl apply -f debug-network-capture.yaml" \
->   --file debug-network-capture.yaml
-> az aks command invoke -g <rg> -n <cluster> \
->   --command "kubectl -n debug-network get pods -o wide"
-> ```
+```bash
+kubectl label ns debug-network \
+  pod-security.kubernetes.io/enforce=privileged --overwrite
+```
 
-1. **Deploy everything:**
-   ```bash
-   kubectl apply -f debug-network-capture.yaml
-   kubectl -n debug-network rollout status ds/debug-capture
-   kubectl -n debug-network rollout status ds/debug-network
-   ```
-
-2. **Confirm both DaemonSets are running on every node:**
-   ```bash
-   kubectl -n debug-network get pods -o wide
-   ```
-
-3. **Leave it running.** The probe curls `https://kubernetes.default/api` every 5s. When the
-   intermittent failure hits, you'll see an error in the probe logs and the trigger will flip:
-   ```bash
-   kubectl -n debug-network logs -l app=debug-network --prefix --tail=20 | grep ERROR
-   kubectl -n debug-network get cm capture-trigger -o jsonpath='{.data}'; echo
-   ```
-   Once triggered, every capture pod captures for **60 more seconds**, then **freezes** and
-   holds its pcap files.
-
-4. **Confirm the captures froze:**
-   ```bash
-   kubectl -n debug-network logs -l app=debug-capture --prefix --tail=5
-   # look for: "[CAPTURE] frozen on <node>:"
-   ```
-
-5. **Retrieve the pcaps** (do this for each node of interest — at least the node that fired
-   the trigger and the node(s) running CoreDNS):
-   ```bash
-   for POD in $(kubectl -n debug-network get pod -l app=debug-capture -o name); do
-     NAME=${POD##*/}
-     mkdir -p ./caps/$NAME
-     kubectl -n debug-network cp $NAME:/captures ./caps/$NAME -c tcpdump
-   done
-   ```
-   Files are named `ring-<node>.pcap0`, `ring-<node>.pcap1`, ... (the ring buffer slices).
-
-6. **Analyse**, correlating both ends around the trigger timestamp
-   (`kubectl -n debug-network get cm capture-trigger -o jsonpath='{.data.triggeredAt}'`):
-   ```bash
-   tcpdump -nr ./caps/<pod>/ring-<node>.pcap0 'port 53'   # DNS query/response (CoreDNS side)
-   tcpdump -nr ./caps/<pod>/ring-<node>.pcap0 'port 443'  # apiserver connection (client side)
-   # or open in Wireshark
-   ```
-   This tells you whether DNS queries leave the node, reach CoreDNS, and whether replies
-   come back during the failure window.
-
-## Testing it before the long run
-
-Validate the whole pipeline in a couple of minutes instead of waiting days for a real failure.
-
-### Option A — end-to-end test (recommended)
-
-Force the probe to fail immediately in a way that exercises a **real CoreDNS lookup** and a
-**connection attempt**, by pointing it at a closed port on the API service:
+## Deploy
 
 ```bash
 kubectl apply -f debug-network-capture.yaml
-kubectl -n debug-network rollout status ds/debug-capture ds/debug-network
-
-# DNS resolves via CoreDNS, then the TCP connect times out → curl exit 28
-kubectl -n debug-network set env ds/debug-network TARGET_URL=https://kubernetes.default:9999/
+kubectl -n debug-network rollout status ds/debug-capture
+kubectl -n debug-network rollout status ds/debug-network
+kubectl -n debug-network get pods -o wide
 ```
 
-Within ~10s the probe logs an error and flips the trigger; capture pods capture 60s more and
-freeze. Verify all three properties:
+For a private cluster, run the same commands from a host with cluster API access or through
+the provider's in-cluster command facility.
+
+## Monitor and retrieve captures
+
+Probe logs show outage starts and recovery:
 
 ```bash
-# 1) trigger fired
-kubectl -n debug-network get cm capture-trigger -o jsonpath='{.data}'; echo
-
-# 2) capture pods froze
-kubectl -n debug-network logs -l app=debug-capture --tail=3 --prefix
-
-# 3) inspect a pcap in place and confirm BOTH ends are present.
-#    Note: the BPF filter keeps only 53/443/6443, so the :9999 connect SYNs are
-#    intentionally NOT captured. We validate the DNS lookup (CoreDNS side) and the
-#    apiserver traffic on 443 (the trigger PATCH / poll calls ride this connection).
-POD=$(kubectl -n debug-network get pod -l app=debug-capture -o name | head -1)
-F=$(kubectl -n debug-network exec ${POD##*/} -c tcpdump -- sh -c 'ls /captures/ring-*.pcap0' | head -1)
-kubectl -n debug-network exec ${POD##*/} -c tcpdump -- tcpdump -nr "$F" 'port 53'     | head  # CoreDNS query/response (server end)
-kubectl -n debug-network exec ${POD##*/} -c tcpdump -- tcpdump -nr "$F" 'tcp port 443' | head  # client <-> apiserver
+kubectl -n debug-network logs -l app=debug-network --prefix --tail=50
+kubectl -n debug-network logs -l app=debug-capture --prefix --tail=50
 ```
 
-Seeing the **port-53 exchange** (an `A?`/`AAAA?` query to the CoreDNS pod IP, captured on
-both the host `eth0` and the pod veth) and the **port-443** client/apiserver traffic proves:
-the ring buffer works, the trigger fires cluster-wide, and both ends are captured at the node
-level. For a **real** investigation the probe targets the API on 443, which the filter keeps —
-so the actual failing connection *is* captured.
-
-### Option B — quick sanity check (no probe failure needed)
-
-Flip the flag manually and confirm every node's capture freezes:
+Download every node's current ring, completed event folders, and metadata:
 
 ```bash
-kubectl -n debug-network patch cm capture-trigger --type merge -p '{"data":{"triggered":"true"}}'
-kubectl -n debug-network logs -l app=debug-capture --tail=3 --prefix   # expect "frozen"
+./download-pcaps.sh
 ```
 
-### Re-arm after a test
+Output is grouped by capture pod:
 
-The capture pods freeze permanently on the first trigger (by design, to catch the first real
-event). To run again, reset the flag, restart the capture DaemonSet, and restore the probe URL:
+```text
+pcaps/<pod>/
+├── ring-<node>.pcap0 ...
+└── error-<event-id>-<node>/
+    ├── window-<node>.pcap
+    └── metadata.txt
+```
+
+`metadata.txt` records the event identifier, node, event time, requested UTC window, trigger
+details, and extraction status. A successful event has `status=complete`. If merge or trim
+fails, the folder retains raw or untrimmed data and the relevant error output instead of
+presenting it as a successful window.
+
+Example analysis:
 
 ```bash
-kubectl -n debug-network patch cm capture-trigger --type merge -p '{"data":{"triggered":"false"}}'
-kubectl -n debug-network rollout restart ds/debug-capture
-kubectl -n debug-network set env ds/debug-network TARGET_URL=https://kubernetes.default/api
+tcpdump -nr ./pcaps/<pod>/error-<event-id>-<node>/window-<node>.pcap 'port 53'
+tcpdump -nr ./pcaps/<pod>/error-<event-id>-<node>/window-<node>.pcap 'port 443 or port 6443'
 ```
+
+## Test the pipeline
+
+Point the probe at a closed API service port to force an outage after a real DNS lookup:
+
+```bash
+kubectl -n debug-network set env ds/debug-network \
+  TARGET_URL=https://kubernetes.default:9999/
+kubectl -n debug-network rollout status ds/debug-network
+```
+
+Wait at least 70 seconds, then inspect capture logs and event folders:
+
+```bash
+kubectl -n debug-network logs -l app=debug-capture --prefix --tail=20
+POD=$(kubectl -n debug-network get pod -l app=debug-capture -o jsonpath='{.items[0].metadata.name}')
+kubectl -n debug-network exec "$POD" -c tcpdump -- ls -la /captures
+```
+
+Restore the normal URL. The first successful probe logs recovery and re-arms the next outage:
+
+```bash
+kubectl -n debug-network set env ds/debug-network \
+  TARGET_URL=https://kubernetes.default/api
+```
+
+Port 9999 is intentionally outside the capture filter; this test validates DNS, triggering,
+and extraction. Real API failures on ports 443 or 6443 are included in the event window.
 
 ## Tuning
 
-| Want to... | Change |
+| Goal | Setting |
 | --- | --- |
-| Capture longer after the failure | `sleep 60` in the capture container script |
-| Use less / more disk | `-W` (file count) and `-C` (MB per file) in the `tcpdump` command |
-| Capture only DNS | Set the BPF filter to `port 53` |
-| Reduce per-packet size | Replace `-s 0` with e.g. `-s 128` (headers only) |
-| Persist pcaps across pod restarts | Already uses a `hostPath` at `/var/log/debug-capture` on each node |
-| Catch repeated events | Convert the capture loop to reset the flag and relaunch `tcpdump` instead of `sleep infinity` |
+| Keep more or less history | Change tcpdump `-W` file count or `-C` MB per file |
+| Change the event window | Set `PRE_EVENT_SECONDS` and `POST_EVENT_SECONDS` |
+| Capture only DNS | Change the BPF filter to `port 53` |
+| Store shorter packet payloads | Replace `-s 0` with a smaller snapshot length |
+
+The ring bounds live capture data, but completed event folders accumulate until explicitly
+cleaned. Under heavy traffic, the 250 MB ring may contain less than the requested pre-event
+duration.
 
 ## Cleanup
 
+Stop capture before deleting node data:
+
 ```bash
 kubectl delete -f debug-network-capture.yaml
-# Optionally remove the pcap files left on each node under /var/log/debug-capture
+kubectl apply -f cleanup-captures.yaml
+kubectl -n pcap logs -l app=debug-capture-cleanup --prefix
 ```
 
-## Notes and caveats
+After every node logs `[CLEANUP] done`, remove the cleanup DaemonSet and its namespace:
 
-- On **overlay CNIs** (VXLAN/IPIP), the copy of the packet on the physical `eth0` may be
-  **encapsulated**. `-i any` also captures the decapsulated copy on the `cni*/veth`
-  interfaces, so you still get readable DNS. Add the overlay port (e.g. `8472`) to the BPF
-  filter if you want to inspect the encapsulated frames too.
-- `hostNetwork: true` means the capture pods share the node's network stack. This is required
-  for host-level capture; it does **not** change the probe pods, which stay on the normal pod
-  network to faithfully reproduce the customer's workload path.
-- The probe keeps `--max-time 2` so each attempt fails fast and matches the observed customer
-  errors (curl exit code 28).
+```bash
+kubectl delete -f cleanup-captures.yaml
+```
 
+`cleanup-captures.yaml` deletes **everything** under `/var/log/debug-capture` on every
+scheduled node. Do not run it concurrently with the capture DaemonSet.
+
+## Caveats
+
+- Capture requires privileged host access and should be deployed only for controlled
+  diagnostics.
+- On overlay CNIs, physical-interface traffic may be encapsulated. `-i any` also sees
+  decapsulated traffic on CNI and veth interfaces.
+- Capture is node-local. An outage observed by one probe creates an event only on that node.
+- A probe pod restart during an ongoing outage normally preserves its hostPath outage latch;
+  a successful probe clears stale latches.

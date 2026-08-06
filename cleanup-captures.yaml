@@ -1,0 +1,86 @@
+# =====================================================================
+# One-off cleanup for debug-network-capture.yaml output.
+# ---------------------------------------------------------------------
+# The capture DaemonSet writes to the node-local hostPath
+# /var/log/debug-capture (mounted as /captures in the pods):
+#   ring-<node>.pcap0..N   (rolling tcpdump ring slices)
+#   trigger-<node>         (probe -> capture trigger file)
+#   outage-<node>                (probe outage latch)
+#   error-<event-id>-<node>/     (per-event window + metadata)
+#
+# This DaemonSet lands one pod per node, wipes EVERYTHING under that
+# folder, including unrecognized files, then sleeps so you can read the
+# logs. It does NOT delete the folder itself.
+#
+# USAGE:
+#   1. Make sure the capture is NOT running (avoid racing a live tcpdump):
+#        kubectl delete -f debug-network-capture.yaml
+#   2. Run the cleanup and check per-node logs:
+#        kubectl apply -f cleanup-captures.yaml
+#        kubectl -n pcap logs -l app=debug-capture-cleanup --prefix
+#   3. When every node reports "[CLEANUP] done", remove the cleanup:
+#        kubectl delete -f cleanup-captures.yaml
+# =====================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pcap
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: debug-capture-cleanup
+  namespace: pcap
+  labels:
+    app: debug-capture-cleanup
+spec:
+  selector:
+    matchLabels:
+      app: debug-capture-cleanup
+  template:
+    metadata:
+      labels:
+        app: debug-capture-cleanup
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+        - operator: "Exists"           # run on every node, incl. tainted/control-plane
+      volumes:
+        - name: captures
+          hostPath:
+            path: /var/log/debug-capture
+            type: DirectoryOrCreate
+      containers:
+        - name: cleanup
+          image: busybox
+          securityContext:
+            privileged: true           # ensure we can remove root-owned pcaps
+          volumeMounts:
+            - name: captures
+              mountPath: /captures
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -u
+              echo "[CLEANUP] node=$(hostname) BEFORE:"
+              ls -lah /captures 2>/dev/null || true
+              # Remove all previous-run artefacts but keep the mount directory.
+              rm -rf /captures/error-*-* \
+                     /captures/ring-*.pcap* \
+                     /captures/trigger-* \
+                     /captures/outage-* \
+                     /captures/window-*.pcap* 2>/dev/null || true
+              # Catch anything else left behind (dotfiles included).
+              rm -rf /captures/* /captures/.[!.]* 2>/dev/null || true
+              echo "[CLEANUP] node=$(hostname) AFTER:"
+              ls -lah /captures 2>/dev/null || true
+              echo "[CLEANUP] done on $(hostname); sleeping so logs stay readable."
+              echo "[CLEANUP] delete this DaemonSet when finished: kubectl delete -f cleanup-captures.yaml"
+              # Keep the pod Running (not CrashLoop/Completed) so `kubectl logs`
+              # works until you remove the DaemonSet.
+              while true; do sleep 3600; done
+          resources:
+            requests: { cpu: "50m", memory: "32Mi" }
+            limits:   { cpu: "200m", memory: "64Mi" }
